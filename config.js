@@ -591,6 +591,8 @@ function main(config) {
       // Claude Helper 绕过 fake-ip 直连真 IP；VPSDance 只有精确名 Claude，对不上 Helper。
       // ^claude：Claude / Claude Helper / claude.exe。软路由上看不到对端进程，这条空跑。
       `PROCESS-NAME-REGEX,(?i)^claude,${G.ai}`,
+      // Android 官方包名；本机 Clash 才能看到，软路由空跑。
+      `PROCESS-NAME,com.anthropic.claude,${G.ai}`,
 
       `RULE-SET,ai,${G.ai}`,
       // 须在 applecn/microsoft/cn 之前，否则 time.apple.com / time.windows.com / ntp.aliyun.com 被直连。
