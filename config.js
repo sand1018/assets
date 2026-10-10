@@ -588,6 +588,10 @@ function main(config) {
       `AND,((NETWORK,UDP),(DST-PORT,19302)),${G.select}`,
       `AND,((NETWORK,UDP),(DST-PORT,5349)),${G.select}`,
 
+      // Claude Helper 绕过 fake-ip 直连真 IP；VPSDance 只有精确名 Claude，对不上 Helper。
+      // ^claude：Claude / Claude Helper / claude.exe。软路由上看不到对端进程，这条空跑。
+      `PROCESS-NAME-REGEX,(?i)^claude,${G.ai}`,
+
       `RULE-SET,ai,${G.ai}`,
       // 须在 applecn/microsoft/cn 之前，否则 time.apple.com / time.windows.com / ntp.aliyun.com 被直连。
       `RULE-SET,ntp,${G.ai}`,
