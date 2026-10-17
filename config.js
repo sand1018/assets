@@ -282,6 +282,19 @@ function main(config) {
     "DOMAIN-SUFFIX,lanhuapp.com,DIRECT",
   ];
 
+  // 指纹浏览器强制走节点选择。网页流量在内核进程，不在 Electron 壳里：
+  //   Windows：RoxyChrome.exe / RoxyFirefox.exe / roxynet.exe / RoxyBrowser.exe
+  //            （已在本机核对，chrome-bin 与 default-browser-bin）
+  //   macOS：进程名无 .exe；真正发包的是 "RoxyChrome Helper"、"RoxyBrowser Helper"，
+  //          以及 Helper (Renderer) / (GPU) 这类带角色后缀的可执行名。
+  // 须位于 private 直连之后（127.0.0.1 的本机调试/IPC 仍直连），
+  // 并位于 STUN、.cn、国区 Apple/Microsoft 等任何 DIRECT 之前，避免真实 IP 漏出。
+  // 整进程进节点选择，不按域名再拆组，保证同一窗口出口一致。
+  // 软路由上看不到对端进程，这条空跑。
+  const ROXY_PROXY = [
+    `PROCESS-NAME-REGEX,(?i)^(RoxyBrowser|RoxyChrome|RoxyFirefox|roxynet)( Helper.*)?(\\.exe)?$,${G.select}`,
+  ];
+
   // 远程桌面 / 远控软件优先直连：必须放在 STUN 代理规则前面。
   const REMOTE_DESKTOP_DIRECT = [
     "PROCESS-NAME-REGEX,(?i)(uuremote|gameviewer|uuyc|todesk|sunlogin|anydesk|teamviewer|rustdesk|mstsc),DIRECT",
@@ -572,6 +585,9 @@ function main(config) {
 
       "RULE-SET,private,DIRECT",
       "RULE-SET,privateip,DIRECT,no-resolve",
+
+      // Roxy 浏览器：私网已在上方放行，其余流量一律进节点选择。
+      ...ROXY_PROXY,
 
       // 远控软件优先直连：必须位于下方 STUN 代理规则之前，
       // 否则打洞流量会被全局规则截走。
