@@ -40,7 +40,7 @@ function main(config) {
     final: "漏网之鱼",
   };
 
-  // 游戏平台域名集（MetaCubeX geosite）；挂到 G.game，默认 DIRECT。
+  // 游戏平台域名集（MetaCubeX geosite）；挂到 G.game。
   const GAME_SITES = [
     "steam",
     "epicgames",
@@ -415,9 +415,18 @@ function main(config) {
   // MetaCubeX/meta-rules-dat 的 meta 分支：mihomo 官方维护，每日更新。
   const RS_PREFIX =
     "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo";
+  // 有节点时显式通过自动选择拉取规则集，避免依赖冷启动兜底或总闸切 DIRECT 后更新失败。
+  const providerProxy = hasNodes ? G.auto : undefined;
+  const siteProvider = (name) =>
+    buildSiteProvider(RS_PREFIX, name, providerProxy);
+  const ipProvider = (name) => buildIpProvider(RS_PREFIX, name, providerProxy);
+  const bmProvider = (folder) =>
+    buildBmClassicalProvider(BM_CLASH, folder, providerProxy);
 
   Object.assign(config, {
-    ipv6: false,
+    // 开启顶层 ipv6 仅用于让 TUN 接管系统 IPv6 路由（无 IPv6 协议栈时内核自动忽略）；
+    // 配合下方 dns.ipv6: false + IP-CIDR6,::/0,REJECT，从内核层封死公网 IPv6 旁路泄露。
+    ipv6: true,
     mode: "rule",
     "log-level": "info",
     "tcp-concurrent": true,
@@ -461,13 +470,16 @@ function main(config) {
       enable: true,
       // mixed：DNS 劫持比 system 更稳；若某应用异常再退回 system。
       stack: "mixed",
-      "dns-hijack": ["any:53", "tcp://any:853", "udp://any:853"],
+      // mihomo sing_tun 中 any:53 已同时劫持 UDP/53 与 TCP/53（含发往 IPv6 DNS 的 53 端口）；
+      // 853 改由下方 DST-PORT,853,REJECT 拦截。
+      "dns-hijack": ["any:53"],
       "auto-route": true,
       "auto-detect-interface": true,
     },
 
     dns: {
       enable: true,
+      // 不返回 AAAA 记录、不分配 IPv6 fake-ip，所有域名流量统一走 IPv4。
       ipv6: false,
       "enhanced-mode": "fake-ip",
       "fake-ip-range": "198.18.0.1/16",
@@ -515,12 +527,14 @@ function main(config) {
     },
 
     "rule-providers": {
-      private: buildSiteProvider(RS_PREFIX, "private"),
-      privateip: buildIpProvider(RS_PREFIX, "private"),
-      stun: buildSiteProvider(RS_PREFIX, "category-stun"),
-      ai: buildSiteProvider(RS_PREFIX, "category-ai-!cn"),
+      private: siteProvider("private"),
+      privateip: ipProvider("private"),
+      stun: siteProvider("category-stun"),
+      ai: siteProvider("category-ai-!cn"),
+      // Stripe 支付与风控域名：与 AI 共用同一出口，避免 AI 走家宽而付款走机场触发风控。
+      stripe: siteProvider("stripe"),
       // Claude Code 用 NTP 判时区；须与 AI 同出口。含 time.apple.com / 阿里云 NTP，须排在 applecn/cn 前。
-      ntp: buildSiteProvider(RS_PREFIX, "category-ntp"),
+      ntp: siteProvider("category-ntp"),
       // 海外 AI 全集（VPSDance 多源合并去重，含 Cursor / OpenAI / Claude 等）。
       // 用 global.yaml 不用 all.yaml，避免国内 AI 被送进代理组。
       aiglobal: {
@@ -530,41 +544,39 @@ function main(config) {
         interval: 86400,
         path: "./ruleset/ai-global.yaml",
         url: "https://cdn.jsdelivr.net/gh/VPSDance/ai-proxy-rules@main/rules/clash/global.yaml",
+        ...(providerProxy ? { proxy: providerProxy } : {}),
       },
-      applecn: buildSiteProvider(RS_PREFIX, "apple-cn"),
-      apple: buildSiteProvider(RS_PREFIX, "apple"),
+      applecn: siteProvider("apple-cn"),
+      apple: siteProvider("apple"),
       // MetaCubeX geosite 使用 microsoft@cn / azure@cn（不是 *-cn 文件名）
-      microsoftcn: buildSiteProvider(RS_PREFIX, "microsoft@cn"),
-      azurecn: buildSiteProvider(RS_PREFIX, "azure@cn"),
-      microsoft: buildSiteProvider(RS_PREFIX, "microsoft"),
-      netflix: buildSiteProvider(RS_PREFIX, "netflix"),
-      disney: buildSiteProvider(RS_PREFIX, "disney"),
-      youtube: buildSiteProvider(RS_PREFIX, "youtube"),
-      spotify: buildSiteProvider(RS_PREFIX, "spotify"),
+      microsoftcn: siteProvider("microsoft@cn"),
+      azurecn: siteProvider("azure@cn"),
+      microsoft: siteProvider("microsoft"),
+      netflix: siteProvider("netflix"),
+      disney: siteProvider("disney"),
+      youtube: siteProvider("youtube"),
+      spotify: siteProvider("spotify"),
       // 成人整包；挂流媒体。须在下方 proxy（geolocation-!cn）之前命中。
-      porn: buildSiteProvider(RS_PREFIX, "category-porn"),
+      porn: siteProvider("category-porn"),
       // 推送 / B 站 / 游戏（借鉴 ACL4SSR 粒度，规则源仍用 MetaCubeX）。
-      googlefcm: buildSiteProvider(RS_PREFIX, "googlefcm"),
-      google: buildSiteProvider(RS_PREFIX, "google"),
-      googleip: buildIpProvider(RS_PREFIX, "google"),
+      googlefcm: siteProvider("googlefcm"),
+      google: siteProvider("google"),
+      googleip: ipProvider("google"),
       // Drive 桌面端进程/域名；classical，挂 Google 组（不进网盘组）。
-      googledrive: buildBmClassicalProvider(BM_CLASH, "GoogleDrive"),
-      bilibili: buildSiteProvider(RS_PREFIX, "bilibili"),
+      googledrive: bmProvider("GoogleDrive"),
+      bilibili: siteProvider("bilibili"),
       ...Object.fromEntries(
-        GAME_SITES.map((name) => [name, buildSiteProvider(RS_PREFIX, name)]),
+        GAME_SITES.map((name) => [name, siteProvider(name)]),
       ),
       // 国外网盘：blackmatrix7 classical；provider 名小写，与下方 RULE-SET 对应。
       ...Object.fromEntries(
-        CLOUD_RULES.map((name) => [
-          name.toLowerCase(),
-          buildBmClassicalProvider(BM_CLASH, name),
-        ]),
+        CLOUD_RULES.map((name) => [name.toLowerCase(), bmProvider(name)]),
       ),
-      proxy: buildSiteProvider(RS_PREFIX, "geolocation-!cn"),
-      cn: buildSiteProvider(RS_PREFIX, "cn"),
-      cnip: buildIpProvider(RS_PREFIX, "cn"),
-      telegram: buildSiteProvider(RS_PREFIX, "telegram"),
-      telegramip: buildIpProvider(RS_PREFIX, "telegram"),
+      proxy: siteProvider("geolocation-!cn"),
+      cn: siteProvider("cn"),
+      cnip: ipProvider("cn"),
+      telegram: siteProvider("telegram"),
+      telegramip: ipProvider("telegram"),
     },
 
     "proxy-groups": hasNodes
@@ -579,12 +591,17 @@ function main(config) {
       // App HTTP DNS / 部分内置安全 DNS 域名关键字（子串；过宽误伤时再收窄）。
       "DOMAIN-KEYWORD,-httpdns-,REJECT",
       "DOMAIN-KEYWORD,dns-query,REJECT",
+      // 拦截应用/系统层 DoT(TCP/853) 与 DoQ(UDP/853)，防绕过 fake-ip；不影响 mihomo 内置 bootstrap。
+      "DST-PORT,853,REJECT",
 
       // 第三方公共 DoH/DoT/DNS IP：名单尽量全；普通站 HTTP/3 仍走后续规则分流。
       ...buildDohRejectRules(DOH_BLOCK_SUFFIXES, DOH_BLOCK_IPS),
 
       "RULE-SET,private,DIRECT",
       "RULE-SET,privateip,DIRECT,no-resolve",
+      // 局域网/链路本地 IPv6 已在上方 privateip 放行；其余公网裸 IPv6 一律阻断，
+      // 防止硬编码 IPv6 / WebRTC IPv6 旁路泄露，也避免打向不支持 IPv6 的代理节点（不影响 IPv4）。
+      "IP-CIDR6,::/0,REJECT,no-resolve",
 
       // Roxy 浏览器：私网已在上方放行，其余流量一律进节点选择。
       ...ROXY_PROXY,
@@ -605,13 +622,20 @@ function main(config) {
       `AND,((NETWORK,UDP),(DST-PORT,5349)),${G.select}`,
 
       // Claude Helper 绕过 fake-ip 直连真 IP；VPSDance 只有精确名 Claude，对不上 Helper。
-      // ^claude：Claude / Claude Helper / claude.exe。软路由上看不到对端进程，这条空跑。
+      // 先拦 UDP（防 QUIC 绕过或非 UDP 家宽超时），强制回落到稳定 TCP。
+      // ^claude：Claude / Claude Helper / claude.exe。软路由上看不到对端进程，这两组空跑。
+      "AND,((NETWORK,UDP),(PROCESS-NAME-REGEX,(?i)^claude)),REJECT",
       `PROCESS-NAME-REGEX,(?i)^claude,${G.ai}`,
       // Android 官方包名；本机 Clash 才能看到，软路由空跑。
+      "AND,((NETWORK,UDP),(PROCESS-NAME,com.anthropic.claude)),REJECT",
       `PROCESS-NAME,com.anthropic.claude,${G.ai}`,
 
+      // AI 与 Stripe 阻断 UDP（防 QUIC 绕过与非 UDP 家宽超时），强制走稳定 TCP。
+      "AND,((NETWORK,UDP),(RULE-SET,ai)),REJECT",
       `RULE-SET,ai,${G.ai}`,
-      // 须在 applecn/microsoft/cn 之前，否则 time.apple.com / time.windows.com / ntp.aliyun.com 被直连。
+      "AND,((NETWORK,UDP),(RULE-SET,stripe)),REJECT",
+      `RULE-SET,stripe,${G.ai}`,
+      // NTP 为 UDP/123，切勿阻断 UDP；须在 applecn/microsoft/cn 之前，避免国内 NTP 直连暴露时区。
       `RULE-SET,ntp,${G.ai}`,
       `RULE-SET,netflix,${G.stream}`,
       `RULE-SET,disney,${G.stream}`,
@@ -622,12 +646,14 @@ function main(config) {
       `RULE-SET,telegramip,${G.telegram},no-resolve`,
       // 海外 AI 全集：classical 线性匹配，置于流媒体/Telegram 之后免扫高频流量；
       // 置于 Apple/Google/Microsoft 之前，防止 microsoft/google 集抢走 Copilot / Gemini / Cursor。
+      // (NETWORK,UDP) 置前，TCP 流量直接短路，不重复扫 classical 规则。
+      "AND,((NETWORK,UDP),(RULE-SET,aiglobal)),REJECT",
       `RULE-SET,aiglobal,${G.ai}`,
 
       // B 站：默认直连；港台限定可在「哔哩哔哩」组选手动/地区节点（须在 proxy/cn 之前）。
       `RULE-SET,bilibili,${G.bilibili}`,
 
-      // 游戏平台：默认直连；须在 geolocation-!cn 之前，避免 Steam 等被送进节点选择。
+      // 游戏平台：须在 geolocation-!cn 之前；延迟敏感时可在「游戏」组内切 DIRECT。
       ...GAME_SITES.map((name) => `RULE-SET,${name},${G.game}`),
 
       // 国区 Apple / Microsoft 直连，避免全球规则集抢在 cn 前把国区流量送进策略组→节点选择。
@@ -657,9 +683,7 @@ function main(config) {
       "RULE-SET,cn,DIRECT",
       "RULE-SET,cnip,DIRECT,no-resolve",
 
-      // GeoIP 中国段改走 漏网之鱼，避免边界段误判时直接泄露。
-      `GEOIP,CN,${G.final},no-resolve`,
-
+      // 兜底统一走漏网之鱼（fail-closed，不含 DIRECT），避免未命中规则或边界 IP 泄露。
       `MATCH,${G.final}`,
     ],
   });
@@ -803,8 +827,8 @@ function buildDohRejectRules(suffixes, ips) {
 }
 
 // 生成 domain 类型的 rule-provider 配置。
-function buildSiteProvider(prefix, name) {
-  return {
+function buildSiteProvider(prefix, name, proxy) {
+  const provider = {
     type: "http",
     behavior: "domain",
     format: "mrs",
@@ -812,11 +836,13 @@ function buildSiteProvider(prefix, name) {
     path: `./ruleset/geosite-${name}.mrs`,
     url: `${prefix}/geosite/${name}.mrs`,
   };
+  if (proxy) provider.proxy = proxy;
+  return provider;
 }
 
 // 生成 ipcidr 类型的 rule-provider 配置。
-function buildIpProvider(prefix, name) {
-  return {
+function buildIpProvider(prefix, name, proxy) {
+  const provider = {
     type: "http",
     behavior: "ipcidr",
     format: "mrs",
@@ -824,12 +850,14 @@ function buildIpProvider(prefix, name) {
     path: `./ruleset/geoip-${name}.mrs`,
     url: `${prefix}/geoip/${name}.mrs`,
   };
+  if (proxy) provider.proxy = proxy;
+  return provider;
 }
 
 // blackmatrix7 Clash classical 规则集（yaml，可含 DOMAIN/IP/PROCESS）。
 // folder 与文件名通常一致，如 PikPak/PikPak.yaml。
-function buildBmClassicalProvider(prefix, folder) {
-  return {
+function buildBmClassicalProvider(prefix, folder, proxy) {
+  const provider = {
     type: "http",
     behavior: "classical",
     format: "yaml",
@@ -837,6 +865,8 @@ function buildBmClassicalProvider(prefix, folder) {
     path: `./ruleset/bm-${folder.toLowerCase()}.yaml`,
     url: `${prefix}/${folder}/${folder}.yaml`,
   };
+  if (proxy) provider.proxy = proxy;
+  return provider;
 }
 
 // 构建有节点时的策略组（双层 + hidden + icon；名称纯文字，图标走 icon 字段）。
@@ -880,7 +910,7 @@ function buildProxyGroups(G, urlTest, usableNodes, regionGroups, regionNames) {
     印度: "in",
   };
 
-  // 跟总闸：节点选择优先（AI / 流媒体 / TG / Google / 网盘 / 微软 / 游戏）。
+  // 跟总闸：节点选择优先（流媒体 / TG / Google / 网盘 / 微软 / 游戏）。
   const followSelect = [
     G.select,
     G.auto,
@@ -888,6 +918,8 @@ function buildProxyGroups(G, urlTest, usableNodes, regionGroups, regionNames) {
     "DIRECT",
     ...usableNodes,
   ];
+  // 严格代理（不含 DIRECT）：AI 与漏网之鱼共用，防误切直连。
+  const strictProxy = [G.select, G.auto, ...regionNames, ...usableNodes];
   // 默认直连：Apple / B 站（需要时代理）。
   const directFirst = [
     "DIRECT",
@@ -915,7 +947,8 @@ function buildProxyGroups(G, urlTest, usableNodes, regionGroups, regionNames) {
       name: G.ai,
       type: "select",
       icon: `${ICON}/Bot.png`,
-      proxies: followSelect,
+      // 保持 fail-closed：不提供 DIRECT；建议在面板中固定选为静态家宽节点。
+      proxies: strictProxy,
     },
     {
       name: G.stream,
@@ -1000,7 +1033,7 @@ function buildProxyGroups(G, urlTest, usableNodes, regionGroups, regionNames) {
     type: "select",
     icon: `${ICON}/Final.png`,
     // 保持 fail-closed：不提供 DIRECT。
-    proxies: [G.select, G.auto, ...regionNames, ...usableNodes],
+    proxies: strictProxy,
   });
 
   return groups;
