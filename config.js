@@ -1,5 +1,6 @@
 // 生成 mihomo 配置：保留 SubStore 订阅节点，只覆写 DNS、TUN、策略组和规则。
-function main(config) {
+// 支持双模：默认桌面端；SubStore 脚本链接附 #mode=openclash 时输出 OpenClash 软路由适配版。
+function main(config, profileName) {
   config = config || {};
 
   const rawProxies = Array.isArray(config.proxies) ? config.proxies : [];
@@ -646,9 +647,10 @@ function main(config) {
       `RULE-SET,telegramip,${G.telegram},no-resolve`,
       // 海外 AI 全集：classical 线性匹配，置于流媒体/Telegram 之后免扫高频流量；
       // 置于 Apple/Google/Microsoft 之前，防止 microsoft/google 集抢走 Copilot / Gemini / Cursor。
-      // (NETWORK,UDP) 置前，TCP 流量直接短路，不重复扫 classical 规则。
-      "AND,((NETWORK,UDP),(RULE-SET,aiglobal)),REJECT",
-      `RULE-SET,aiglobal,${G.ai}`,
+      // (NETWORK,UDP) 置前，TCP 流量直接短路，不重复扫 classical 规则；
+      // 附 no-resolve 避免 classical 规则集内含 IP 规则时提前触发本地 DNS 解析。
+      "AND,((NETWORK,UDP),(RULE-SET,aiglobal,no-resolve)),REJECT",
+      `RULE-SET,aiglobal,${G.ai},no-resolve`,
 
       // B 站：默认直连；港台限定可在「哔哩哔哩」组选手动/地区节点（须在 proxy/cn 之前）。
       `RULE-SET,bilibili,${G.bilibili}`,
@@ -664,10 +666,13 @@ function main(config) {
       // Google 一律进 Google 组；仅 YouTube→流媒体、Gemini→AI（规则已在更前）。
       // Drive classical 须在 geosite google 前以覆盖桌面端进程。
       // OneDrive 须在 microsoft 全球集之前，否则 sharepoint/onedrive 会被 Microsoft 组抢走。
-      // 其余国外网盘亦置于 proxy 之前，便于单独选高速节点。
-      `RULE-SET,googledrive,${G.google}`,
+      // 其余国外网盘亦置于 proxy 之前，便于单独选高速节点；
+      // classical 规则集统一加 no-resolve（如 MEGA.yaml 含未标 no-resolve 的 IP-CIDR），防止拖慢/提前触发后续域名解析。
+      `RULE-SET,googledrive,${G.google},no-resolve`,
       `RULE-SET,googlefcm,${G.google}`,
-      ...CLOUD_RULES.map((name) => `RULE-SET,${name.toLowerCase()},${G.cloud}`),
+      ...CLOUD_RULES.map(
+        (name) => `RULE-SET,${name.toLowerCase()},${G.cloud},no-resolve`,
+      ),
       `RULE-SET,google,${G.google}`,
       `RULE-SET,googleip,${G.google},no-resolve`,
       `RULE-SET,microsoft,${G.microsoft}`,
@@ -691,6 +696,10 @@ function main(config) {
   // 已有展开节点时去掉动态源，避免与 proxies 双轨；无节点时保留，供上游 provider 继续供数。
   if (proxies.length > 0) {
     delete config["proxy-providers"];
+  }
+
+  if (isOpenClashMode(profileName)) {
+    adaptForOpenClash(config);
   }
 
   return config;
@@ -1118,4 +1127,94 @@ function buildRejectGroups(G) {
       proxies: ["REJECT"],
     },
   ];
+}
+
+// 判断是否为 OpenClash 软路由模式：
+// 1. SubStore 脚本链接参数（推荐）：.../config.js#mode=openclash → $arguments.mode
+// 2. 调用方传入的 profileName 包含 openclash 时作为兜底。
+function isOpenClashMode(profileName) {
+  if (typeof $arguments !== "undefined" && $arguments && $arguments.mode) {
+    return String($arguments.mode).trim().toLowerCase() === "openclash";
+  }
+  if (typeof profileName === "string" && /openclash/i.test(profileName)) {
+    return true;
+  }
+  return false;
+}
+
+// OpenClash（OpenWrt 软路由）后置适配：以「不泄露 DNS / WebRTC」为底线。
+// 保留内网直连（private/privateip）、全屋 DoH/DoT 拦截、STUN 代理、NTP 代理（默认支持 UDP）与 MATCH fail-closed；
+// 仅清理与 OpenClash 托管机制冲突或软路由侧无效的桌面端配置。
+//
+// 路由器侧必配前提（纯配置文件无法替代）：
+// 1. OpenWrt LAN 停用 IPv6 RA / DHCPv6 / NDP 代理，根治 IPv6 DNS 与 WebRTC 旁路泄露；
+// 2. OpenClash 面板：Fake-IP（TUN-混合）+ 开启 UDP 转发 + 本地 DNS 劫持选「使用 Dnsmasq 转发」；
+// 3. OpenClash 面板关闭「自定义上游 DNS」「追加默认/上游 DNS」「IPv6 流量代理」「IPv6 DNS 解析」；
+// 4. 无 RTC 软路由建议在 OpenClash 设 10–15s 启动延时，确保开机先完成 sysntpd 对时再启核。
+function adaptForOpenClash(config) {
+  // 1. TUN 交由 OpenClash 面板与防火墙脚本管理，避免 auto-route 与 OpenWrt 策略路由冲突。
+  delete config.tun;
+
+  // 2. OpenClash 默认不接管 IPv6；IPv6 旁路在 OpenWrt LAN 层封死，不靠 Clash 规则制造假安全感。
+  config.ipv6 = false;
+
+  // 3. 软路由看不到局域网终端进程名，关闭进程查找省掉无效 /proc 开销。
+  config["find-process-mode"] = "off";
+
+  // 4. DNS 适配 OpenWrt：防回环、保内网 hosts、兼容 bootstrap 校验，核心防泄露链路不变。
+  if (config.dns) {
+    config.dns["use-hosts"] = true;
+    // 纯 IP bootstrap 兼容 OpenClash 校验且不依赖冷启动 TLS 校时；
+    // 当前 CN_DOH / FOREIGN_DOH 均为纯 IP，正常路径不触发明文查询。
+    config.dns["default-nameserver"] = ["223.5.5.5", "223.6.6.6"];
+
+    // 移除 system，避免 OpenWrt 下 mihomo → dnsmasq → mihomo DNS 回环（或被 OpenClash 预检移除）；
+    // 局域网主机名交由 Dnsmasq 转发 + use-hosts + fake-ip-filter 本地解析。
+    if (config.dns["nameserver-policy"]) {
+      delete config.dns["nameserver-policy"]["rule-set:private"];
+    }
+
+    // 仅补齐内网/国内常见联网检测域名；绝不放 +.stun.* 或 NTP，保持 WebRTC 与时区防泄露。
+    const extraFakeIpFilter = [
+      "+.internal",
+      "localhost.sec.qq.com",
+      "connect.rom.miui.com",
+      "connectivitycheck.platform.hicloud.com",
+    ];
+    const filter = Array.isArray(config.dns["fake-ip-filter"])
+      ? config.dns["fake-ip-filter"]
+      : [];
+    for (const item of extraFakeIpFilter) {
+      if (!filter.includes(item)) filter.push(item);
+    }
+    config.dns["fake-ip-filter"] = filter;
+  }
+
+  // 5. 规则集路径对齐 OpenClash 默认目录 ./rule_provider/，便于面板查看与清缓存；
+  //    基础直连集取消强绑 url-test 组，避免冷启动或节点波动时拖死内核启动。
+  if (config["rule-providers"]) {
+    const bootstrapProviders = new Set(["private", "privateip", "cn", "cnip"]);
+    for (const [key, provider] of Object.entries(config["rule-providers"])) {
+      if (!provider || typeof provider !== "object") continue;
+      if (typeof provider.path === "string") {
+        provider.path = provider.path.replace(
+          /^\.\/ruleset\//,
+          "./rule_provider/",
+        );
+      }
+      if (bootstrapProviders.has(key)) {
+        delete provider.proxy;
+      }
+    }
+  }
+
+  // 6. 移除软路由无效的进程规则及 IPv6 阻断规则；
+  //    保留 private/privateip 内网直连、DoH/DoT 拦截、STUN 走代理、NTP 走 AI 组与 MATCH fail-closed。
+  if (Array.isArray(config.rules)) {
+    config.rules = config.rules.filter(
+      (rule) =>
+        rule !== "IP-CIDR6,::/0,REJECT,no-resolve" &&
+        !/\bPROCESS-NAME(?:-REGEX)?\b/.test(rule),
+    );
+  }
 }
