@@ -449,7 +449,7 @@ function main(config, profileName) {
     // 域名嗅探：fake-ip 丢映射或应用直连 IP 时，从载荷还原域名再走规则。
     // - HTTP/TLS：TCP Host / SNI
     // - QUIC：UDP/443 等 ClientHello 里的 SNI（HTTP/3）；不配 ports 时内核默认也只嗅 443
-    // - STUN/TURN 明文无 SNI，嗅探无能为力 → 仍靠 stun 规则集 + UDP 3478/19302/5349
+    // - STUN/TURN 明文无 SNI，嗅探无能为力 → 仍靠 stun 规则集 + 3478-3481 / 5349-5350 / 19302-19309 直接 REJECT
     sniffer: {
       enable: true,
       "force-dns-mapping": true,
@@ -618,13 +618,14 @@ function main(config, profileName) {
       // 否则 Parsec 等应用的打洞流量会被全局规则截走。
       ...buildTrustedP2PRules(TRUSTED_P2P),
 
-      // WebRTC/STUN/TURN 前置，避免先命中国内 IP 直连规则导致真实公网 IP 暴露。
+      // WebRTC/STUN/TURN 前置拦截（两端统一 REJECT）：彻底避免真实公网 IP 泄露与 AI 组跨区 IP 分裂；
+      // 远控/Parsec 与 Roxy 均已排在上方放行/分流，不受影响。
       // 已移除 DOMAIN-KEYWORD,stun（子串匹配会误伤 stunning-* 等无关域名），RULE-SET,stun 已覆盖真实 STUN 域名；
       // 端口段不限协议（同时覆盖 UDP STUN 与 TCP TURN 回退）：3478-3481、5349-5350、19302-19309。
-      `RULE-SET,stun,${G.select}`,
-      `DST-PORT,3478-3481,${G.select}`,
-      `DST-PORT,5349-5350,${G.select}`,
-      `DST-PORT,19302-19309,${G.select}`,
+      "RULE-SET,stun,REJECT",
+      "DST-PORT,3478-3481,REJECT",
+      "DST-PORT,5349-5350,REJECT",
+      "DST-PORT,19302-19309,REJECT",
 
       // Claude Helper 绕过 fake-ip 直连真 IP；VPSDance 只有精确名 Claude，对不上 Helper。
       // 先拦 UDP（防 QUIC 绕过或非 UDP 家宽超时），强制回落到稳定 TCP。
@@ -1153,13 +1154,13 @@ function isOpenClashMode(profileName) {
 }
 
 // OpenClash（OpenWrt 软路由）后置适配：以「不泄露 DNS / WebRTC」为底线。
-// 保留内网直连（private/privateip）、全屋 DoH/DoT 拦截、NTP 代理（默认支持 UDP）与 MATCH fail-closed；
-// STUN 统一改为 REJECT 彻底消除 WebRTC 泄露与 AI 组跨区 IP 分裂；仅清理与 OpenClash 冲突或软路由无效的桌面端配置。
+// 保留内网直连（private/privateip）、全屋 DoH/DoT 拦截、STUN 拦截、NTP 代理（默认支持 UDP）与 MATCH fail-closed；
+// 仅清理与 OpenClash 托管机制冲突或软路由侧无效的桌面端配置。
 //
 // 路由器侧必配前提（纯配置文件无法替代，已核对 OpenClash yml_change.sh）：
 // 1. OpenWrt LAN 停用 IPv6 RA / DHCPv6 / NDP 代理，DHCP/DNS 仅本地解析含 /lan/local/localdomain/home.arpa/internal/；
 // 2. OpenClash 面板开启：Fake-IP（TUN-混合）、UDP 转发、本地 DNS 劫持（使用 Dnsmasq 转发）、
-//    respect-rules（DNS 遵循规则）、启用流量嗅探 + 纯 IP 嗅探；
+//    respect-rules（DNS 遵循规则）、启用流量嗅探 + 纯 IP 嗅探 + 自定义流量嗅探（openclash_custom_sniffer.yaml 补回 HTTP/TLS override-destination: true）；
 // 3. OpenClash 面板关闭：自定义上游 DNS、追加默认/WAN 口 DNS、绕过中国大陆 IP、IPv6 流量代理、IPv6 DNS 解析；
 //    匹配进程保持「不修改」或选 off；
 // 4. 无 RTC 软路由建议在 OpenClash 设 10–15s 启动延时，确保开机先完成 sysntpd 对时再启核。
@@ -1231,19 +1232,12 @@ function adaptForOpenClash(config) {
   }
 
   // 6. 移除软路由无效的进程规则及 IPv6 阻断规则；
-  //    STUN（域名 + 3478-3481 / 5349-5350 / 19302-19309）改为 REJECT，彻底消除 WebRTC 泄露与 AI 组跨区 IP 分裂；
-  //    保留 private/privateip 内网直连、DoH/DoT 拦截、NTP 走 AI 组与 MATCH fail-closed。
+  //    保留 private/privateip 内网直连、DoH/DoT 拦截、STUN 拦截、NTP 走 AI 组与 MATCH fail-closed。
   if (Array.isArray(config.rules)) {
-    const stunRuleRe =
-      /^(?:RULE-SET,stun|DST-PORT,(?:3478-3481|5349-5350|19302-19309)),[^,]+$/;
-    config.rules = config.rules
-      .filter(
-        (rule) =>
-          rule !== "IP-CIDR6,::/0,REJECT,no-resolve" &&
-          !/\bPROCESS-NAME(?:-REGEX)?\b/.test(rule),
-      )
-      .map((rule) =>
-        stunRuleRe.test(rule) ? rule.replace(/,[^,]+$/, ",REJECT") : rule,
-      );
+    config.rules = config.rules.filter(
+      (rule) =>
+        rule !== "IP-CIDR6,::/0,REJECT,no-resolve" &&
+        !/\bPROCESS-NAME(?:-REGEX)?\b/.test(rule),
+    );
   }
 }
