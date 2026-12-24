@@ -504,6 +504,9 @@ function main(config, profileName) {
         "rule-set:private": ["system"],
         "rule-set:cn": CN_DOH,
         "+.cn": CN_DOH,
+        // +.push.apple.com 在 fake-ip-filter 中且 Apple 组默认 DIRECT，走 CN_DOH 拿国内就近 APNs IP；
+        // 不放整包 applecn/microsoftcn，msftconnecttest/msftncsi 走 Microsoft 代理组，保持 FOREIGN_DOH 解析更一致。
+        "+.push.apple.com": CN_DOH,
       },
 
       // 不再放通用 +.stun.*，避免浏览器 WebRTC/STUN 丢失 fake-ip 域名上下文。
@@ -616,11 +619,12 @@ function main(config, profileName) {
       ...buildTrustedP2PRules(TRUSTED_P2P),
 
       // WebRTC/STUN/TURN 前置，避免先命中国内 IP 直连规则导致真实公网 IP 暴露。
-      // 已移除 DOMAIN-KEYWORD,stun（子串匹配会误伤 stunning-* 等无关域名），RULE-SET,stun 已覆盖真实 STUN 域名。
+      // 已移除 DOMAIN-KEYWORD,stun（子串匹配会误伤 stunning-* 等无关域名），RULE-SET,stun 已覆盖真实 STUN 域名；
+      // 端口段不限协议（同时覆盖 UDP STUN 与 TCP TURN 回退）：3478-3481、5349-5350、19302-19309。
       `RULE-SET,stun,${G.select}`,
-      `AND,((NETWORK,UDP),(DST-PORT,3478)),${G.select}`,
-      `AND,((NETWORK,UDP),(DST-PORT,19302)),${G.select}`,
-      `AND,((NETWORK,UDP),(DST-PORT,5349)),${G.select}`,
+      `DST-PORT,3478-3481,${G.select}`,
+      `DST-PORT,5349-5350,${G.select}`,
+      `DST-PORT,19302-19309,${G.select}`,
 
       // Claude Helper 绕过 fake-ip 直连真 IP；VPSDance 只有精确名 Claude，对不上 Helper。
       // 先拦 UDP（防 QUIC 绕过或非 UDP 家宽超时），强制回落到稳定 TCP。
@@ -636,6 +640,12 @@ function main(config, profileName) {
       `RULE-SET,ai,${G.ai}`,
       "AND,((NETWORK,UDP),(RULE-SET,stripe)),REJECT",
       `RULE-SET,stripe,${G.ai}`,
+      // 补齐 aiglobal 未全量覆盖的 Claude 遥测（*.statsig.com）与 hCaptcha 人机验证，
+      // 与 AI 主站同出口并禁 UDP（QUIC），防止风控链路 IP 分裂。
+      "AND,((NETWORK,UDP),(DOMAIN-SUFFIX,statsig.com)),REJECT",
+      `DOMAIN-SUFFIX,statsig.com,${G.ai}`,
+      "AND,((NETWORK,UDP),(DOMAIN-SUFFIX,hcaptcha.com)),REJECT",
+      `DOMAIN-SUFFIX,hcaptcha.com,${G.ai}`,
       // NTP 为 UDP/123，切勿阻断 UDP；须在 applecn/microsoft/cn 之前，避免国内 NTP 直连暴露时区。
       `RULE-SET,ntp,${G.ai}`,
       `RULE-SET,netflix,${G.stream}`,
@@ -1143,13 +1153,15 @@ function isOpenClashMode(profileName) {
 }
 
 // OpenClash（OpenWrt 软路由）后置适配：以「不泄露 DNS / WebRTC」为底线。
-// 保留内网直连（private/privateip）、全屋 DoH/DoT 拦截、STUN 代理、NTP 代理（默认支持 UDP）与 MATCH fail-closed；
-// 仅清理与 OpenClash 托管机制冲突或软路由侧无效的桌面端配置。
+// 保留内网直连（private/privateip）、全屋 DoH/DoT 拦截、NTP 代理（默认支持 UDP）与 MATCH fail-closed；
+// STUN 统一改为 REJECT 彻底消除 WebRTC 泄露与 AI 组跨区 IP 分裂；仅清理与 OpenClash 冲突或软路由无效的桌面端配置。
 //
-// 路由器侧必配前提（纯配置文件无法替代）：
-// 1. OpenWrt LAN 停用 IPv6 RA / DHCPv6 / NDP 代理，根治 IPv6 DNS 与 WebRTC 旁路泄露；
-// 2. OpenClash 面板：Fake-IP（TUN-混合）+ 开启 UDP 转发 + 本地 DNS 劫持选「使用 Dnsmasq 转发」；
-// 3. OpenClash 面板关闭「自定义上游 DNS」「追加默认/上游 DNS」「IPv6 流量代理」「IPv6 DNS 解析」；
+// 路由器侧必配前提（纯配置文件无法替代，已核对 OpenClash yml_change.sh）：
+// 1. OpenWrt LAN 停用 IPv6 RA / DHCPv6 / NDP 代理，DHCP/DNS 仅本地解析含 /lan/local/localdomain/home.arpa/internal/；
+// 2. OpenClash 面板开启：Fake-IP（TUN-混合）、UDP 转发、本地 DNS 劫持（使用 Dnsmasq 转发）、
+//    respect-rules（DNS 遵循规则）、启用流量嗅探 + 纯 IP 嗅探；
+// 3. OpenClash 面板关闭：自定义上游 DNS、追加默认/WAN 口 DNS、绕过中国大陆 IP、IPv6 流量代理、IPv6 DNS 解析；
+//    匹配进程保持「不修改」或选 off；
 // 4. 无 RTC 软路由建议在 OpenClash 设 10–15s 启动延时，确保开机先完成 sysntpd 对时再启核。
 function adaptForOpenClash(config) {
   // 1. TUN 交由 OpenClash 面板与防火墙脚本管理，避免 auto-route 与 OpenWrt 策略路由冲突。
@@ -1167,6 +1179,16 @@ function adaptForOpenClash(config) {
     // 纯 IP bootstrap 兼容 OpenClash 校验且不依赖冷启动 TLS 校时；
     // 当前 CN_DOH / FOREIGN_DOH 均为纯 IP，正常路径不触发明文查询。
     config.dns["default-nameserver"] = ["223.5.5.5", "223.6.6.6"];
+
+    // 去掉 proxy-server-nameserver 上的 #DIRECT：
+    // mihomo 对 proxy-server-nameserver 本身固定以 respectRules=false 直连；
+    // 而 OpenClash yml_change.sh 的 proxied_server_reg 白名单不含 DIRECT，保留 #DIRECT 会触发误判，
+    // 导致 OpenClash 自动把 1.1.1.1#节点选择 和明文 223.5.5.5 拼进 proxy-server-nameserver。
+    if (Array.isArray(config.dns["proxy-server-nameserver"])) {
+      config.dns["proxy-server-nameserver"] = config.dns[
+        "proxy-server-nameserver"
+      ].map((entry) => String(entry).replace(/#DIRECT$/i, ""));
+    }
 
     // 移除 system，避免 OpenWrt 下 mihomo → dnsmasq → mihomo DNS 回环（或被 OpenClash 预检移除）；
     // 局域网主机名交由 Dnsmasq 转发 + use-hosts + fake-ip-filter 本地解析。
@@ -1209,12 +1231,19 @@ function adaptForOpenClash(config) {
   }
 
   // 6. 移除软路由无效的进程规则及 IPv6 阻断规则；
-  //    保留 private/privateip 内网直连、DoH/DoT 拦截、STUN 走代理、NTP 走 AI 组与 MATCH fail-closed。
+  //    STUN（域名 + 3478-3481 / 5349-5350 / 19302-19309）改为 REJECT，彻底消除 WebRTC 泄露与 AI 组跨区 IP 分裂；
+  //    保留 private/privateip 内网直连、DoH/DoT 拦截、NTP 走 AI 组与 MATCH fail-closed。
   if (Array.isArray(config.rules)) {
-    config.rules = config.rules.filter(
-      (rule) =>
-        rule !== "IP-CIDR6,::/0,REJECT,no-resolve" &&
-        !/\bPROCESS-NAME(?:-REGEX)?\b/.test(rule),
-    );
+    const stunRuleRe =
+      /^(?:RULE-SET,stun|DST-PORT,(?:3478-3481|5349-5350|19302-19309)),[^,]+$/;
+    config.rules = config.rules
+      .filter(
+        (rule) =>
+          rule !== "IP-CIDR6,::/0,REJECT,no-resolve" &&
+          !/\bPROCESS-NAME(?:-REGEX)?\b/.test(rule),
+      )
+      .map((rule) =>
+        stunRuleRe.test(rule) ? rule.replace(/,[^,]+$/, ",REJECT") : rule,
+      );
   }
 }
