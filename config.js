@@ -1158,11 +1158,12 @@ function isOpenClashMode(profileName) {
 // 仅清理与 OpenClash 托管机制冲突或软路由侧无效的桌面端配置。
 //
 // 路由器侧必配前提（纯配置文件无法替代，已核对 OpenClash yml_change.sh）：
-// 1. OpenWrt LAN 停用 IPv6 RA / DHCPv6 / NDP 代理，DHCP/DNS 仅本地解析含 /lan/local/localdomain/home.arpa/internal/；
+// 1. OpenWrt LAN 停用 IPv6 RA / DHCPv6 / NDP 代理，关闭防火墙软件/硬件流量卸载（及 TurboACC），
+//    DHCP/DNS 仅本地解析含 /lan/local/localdomain/home.arpa/internal/；
 // 2. OpenClash 面板开启：Fake-IP（TUN-混合）、UDP 转发、本地 DNS 劫持（使用 Dnsmasq 转发）、
-//    respect-rules（DNS 遵循规则）、启用流量嗅探 + 纯 IP 嗅探 + 自定义流量嗅探（openclash_custom_sniffer.yaml 补回 HTTP/TLS override-destination: true）；
-// 3. OpenClash 面板关闭：自定义上游 DNS、追加默认/WAN 口 DNS、绕过中国大陆 IP、IPv6 流量代理、IPv6 DNS 解析；
-//    匹配进程保持「不修改」或选 off；
+//    停用 Dnsmasq 缓存、respect-rules（DNS 遵循规则）、启用流量嗅探 + 纯 IP 嗅探 + 自定义流量嗅探（openclash_custom_sniffer.yaml 补回 HTTP/TLS override-destination: true）；
+// 3. OpenClash 面板关闭：仅允许常用端口流量、自定义上游 DNS、追加上游/默认/WAN 口 DNS、绕过中国大陆 IP、IPv6 流量代理、IPv6 DNS 解析；
+//    匹配进程保持「不修改」（走 strict）或在面板显式选 off；
 // 4. 无 RTC 软路由建议在 OpenClash 设 10–15s 启动延时，确保开机先完成 sysntpd 对时再启核。
 function adaptForOpenClash(config) {
   // 1. TUN 交由 OpenClash 面板与防火墙脚本管理，避免 auto-route 与 OpenWrt 策略路由冲突。
@@ -1171,8 +1172,11 @@ function adaptForOpenClash(config) {
   // 2. OpenClash 默认不接管 IPv6；IPv6 旁路在 OpenWrt LAN 层封死，不靠 Clash 规则制造假安全感。
   config.ipv6 = false;
 
-  // 3. 软路由看不到局域网终端进程名，关闭进程查找省掉无效 /proc 开销。
-  config["find-process-mode"] = "off";
+  // 3. 软路由不写 "off"：SubStore(YAML 1.2) 会输出裸 off，OpenClash Ruby(YAML 1.1) 读回后
+  //    变成布尔 false，导致 mihomo 报 invalid find process mode。
+  //    下方已移除所有 PROCESS-NAME 规则，保持 "strict" 按需查找同样不扫 /proc；
+  //    若要显式写入 'off'，请在 OpenClash 面板「匹配进程」中直接选择 off。
+  config["find-process-mode"] = "strict";
 
   // 4. DNS 适配 OpenWrt：防回环、保内网 hosts、兼容 bootstrap 校验，核心防泄露链路不变。
   if (config.dns) {
